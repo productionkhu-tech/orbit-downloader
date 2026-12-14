@@ -17,6 +17,28 @@ const store = new Store();
 // Chromium refuses to autoplay and video.currentSrc stays empty.
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
+// One copy at a time. A second copy shares userData with the first, and on an
+// update both would download to the same .new file and both try to swap the
+// EXE on exit. Double-clicking again now just brings the open window forward.
+const gotSingleLock = app.requestSingleInstanceLock();
+if (!gotSingleLock) {
+  // exit(), not quit(): quit() fires before-quit, which runs the update swap.
+  app.exit(0);
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+}
+
+// The hidden browser and the share-link resolver must look like the same
+// desktop Chrome.
+const BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
 let mainWindow;
 const activeDownloads = new Map();
 
@@ -547,6 +569,7 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  if (!gotSingleLock) return;
   createWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -781,6 +804,56 @@ async function fetchPage(url, refererUrl) {
   }
 }
 
+// Threads share links (threads.com/share/XXXX) answer a plain request with an
+// empty 200 shell; only a request that looks like a browser navigation gets
+// the 302 to the real post. Resolve it here, so the hidden browser opens the
+// post directly instead of being redirected halfway through its load — and the
+// filename gets the post's id, not the share link's.
+const SHARE_LINK = /^https?:\/\/(?:www\.)?threads\.(?:com|net)\/share\//i;
+
+async function resolveShareLink(url) {
+  if (!SHARE_LINK.test(url)) return url;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8_000);
+  try {
+    let cur = url;
+    for (let hop = 0; hop < 4; hop++) {
+      const res = await fetch(cur, {
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'ko,en;q=0.9',
+          'Sec-Fetch-Dest': 'document',
+          'Sec-Fetch-Mode': 'navigate',
+          'Sec-Fetch-Site': 'none',
+          'Sec-Fetch-User': '?1',
+          'Upgrade-Insecure-Requests': '1',
+        },
+      });
+      try { await res.body?.cancel(); } catch (_) {}
+      const loc = res.headers.get('location');
+      if (res.status >= 300 && res.status < 400 && loc) {
+        cur = new URL(loc, cur).toString();
+        if (!SHARE_LINK.test(cur)) break;
+        continue;
+      }
+      break;
+    }
+    if (cur === url) return url;
+    // Drop the tracking token; the post loads the same without it.
+    const u = new URL(cur);
+    u.searchParams.delete('xmt');
+    return u.toString();
+  } catch (e) {
+    ulog.warn(`공유 링크 해석 실패 (${e.message}) — 원래 주소로 진행: ${url}`);
+    return url;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // Quality score from a JSON-style label (e.g. "HD", "FHD", "1080p", "SD").
 function scoreLabel(label) {
   const l = label.toLowerCase();
@@ -972,22 +1045,52 @@ function urlIdSuffix(pageUrl) {
   } catch (_) { return ''; }
 }
 
-async function extractViaBrowser(pageUrl, timeoutMs = 25_000) {
-  if (!/^https?:\/\//i.test(pageUrl)) return { stream: null, title: '' };
+// The hidden browser used to give up the moment loadURL rejected, without
+// ever looking at the page. In a running copy of the app every tier-3 attempt
+// then died with ERR_FAILED (-2) — Threads and other sites alike — while the
+// same pages loaded fine in a fresh browser. So a failed or stuck load no
+// longer ends extraction: watch the page anyway, and if it really is dead, try
+// once more in a brand-new browser.
+const LOAD_CAP_MS = 12_000;   // a load that hasn't settled by now won't
+const WATCH_MS = 20_000;      // how long a loaded page gets to start a video
+const DEAD_GRACE_MS = 6_000;  // after a failed load, in case it recovers anyway
+const waitMs = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  const part = session.fromPartition('orbit-extract-' + Date.now()); // in-memory
+// One hidden browser at a time. Each is a full Chromium page; a queue of five
+// Threads links would otherwise open five at once.
+let browserQueue = Promise.resolve();
+function extractViaBrowser(pageUrl, opts = {}) {
+  // Wait for the run ahead, but never forever: a stuck run must not hold
+  // every later Threads link hostage. (A normal run ends well inside this.)
+  const ahead = Promise.race([browserQueue, waitMs(90_000)]);
+  const run = ahead.then(() => extractViaBrowserNow(pageUrl, opts));
+  browserQueue = run.catch(() => {});
+  return run;
+}
+
+async function extractViaBrowserNow(pageUrl, { onStatus } = {}) {
+  if (!/^https?:\/\//i.test(pageUrl)) return { stream: null, title: '' };
+  let r = await browserAttempt(pageUrl, 1);
+  if (!r.stream && r.deadPage) {
+    if (onStatus) onStatus('[Orbit] 페이지가 열리지 않았어요. 새 브라우저로 한 번 더 시도합니다…');
+    r = await browserAttempt(pageUrl, 2);
+  }
+  return r;
+}
+
+async function browserAttempt(pageUrl, attempt) {
+  const part = session.fromPartition(`orbit-extract-${Date.now()}-${attempt}`); // in-memory
   const media = [];
   try {
     part.webRequest.onBeforeRequest({ urls: ['*://*/*'] }, (d, cb) => {
-      if (/\.(m3u8|mpd|mp4)(\?|$)/i.test(d.url) && !/rsrc\.php|\/static\//i.test(d.url)) {
-        media.push(d.url);
-      }
+      if (/\.(m3u8|mpd|mp4)(\?|$)/i.test(d.url) && !isJunkMediaUrl(d.url)) media.push(d.url);
       cb({});
     });
   } catch (e) { ulog.warn(`webRequest hook 실패: ${e.message}`); }
 
   let win = null;
   let info = null;
+  let loadErr = '';
   try {
     win = new BrowserWindow({
       show: false,
@@ -1002,29 +1105,42 @@ async function extractViaBrowser(pageUrl, timeoutMs = 25_000) {
       },
     });
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-    win.webContents.setUserAgent(
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-    );
+    win.webContents.setUserAgent(BROWSER_UA);
 
-    await win.loadURL(pageUrl);
+    // Start the load but don't let it decide anything: cap the wait, then
+    // judge by what the page actually shows.
+    const load = win.loadURL(pageUrl).then(() => '', (e) => (e && e.message) || String(e));
+    loadErr = await Promise.race([
+      load,
+      waitMs(LOAD_CAP_MS).then(() => `loadURL ${LOAD_CAP_MS / 1000}초 초과`),
+    ]);
+    if (loadErr) ulog.warn(`브라우저 로딩 경고 (시도 ${attempt}): ${loadErr} — 페이지는 계속 확인`);
 
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 800));
+    const until = Date.now() + (loadErr ? DEAD_GRACE_MS : WATCH_MS);
+    while (Date.now() < until) {
+      await waitMs(800);
       if (!win || win.isDestroyed()) break;
       try {
-        info = await win.webContents.executeJavaScript(
-          '(() => { const vs=[...document.querySelectorAll("video")];' +
-          ' return { srcs: vs.map(v=>v.currentSrc||v.src).filter(Boolean),' +
-          ' title: document.title || "",' +
-          ' og: (document.querySelector(\'meta[property="og:title"]\')||{}).content || "" }; })()'
-        );
+        // On a page that never loaded, executeJavaScript can stay pending
+        // forever. Cap each look so the loop still reaches its deadline.
+        const look = await Promise.race([
+          win.webContents.executeJavaScript(
+            '(() => { const vs=[...document.querySelectorAll("video")];' +
+            ' return { srcs: vs.map(v=>v.currentSrc||v.src).filter(Boolean),' +
+            ' url: location.href,' +
+            ' title: document.title || "",' +
+            ' og: (document.querySelector(\'meta[property="og:title"]\')||{}).content || "" }; })()'
+          ),
+          waitMs(3_000).then(() => null),
+        ]);
+        if (look) info = look;
       } catch (_) { /* still navigating — try again */ }
       if (info && info.srcs.some((x) => /^https?:/i.test(x))) break;
-      if (info && media.length) break;
+      if (media.length) break;
     }
   } catch (e) {
-    ulog.warn(`브라우저 추출 실패: ${e.message}`);
+    loadErr = loadErr || e.message;
+    ulog.warn(`브라우저 추출 오류 (시도 ${attempt}): ${e.message}`);
   } finally {
     try { if (win && !win.isDestroyed()) win.destroy(); } catch (_) {}
   }
@@ -1035,16 +1151,23 @@ async function extractViaBrowser(pageUrl, timeoutMs = 25_000) {
   const best = media.slice().sort((a, b) => mediaScore(b) - mediaScore(a))[0];
   const stream = httpSrc || best || null;
 
-  // Build a filename: "@author - post text [id]".
+  // Build a filename: "@author - post text [id]". The id comes from where the
+  // page ended up, which is the post even if we were handed some other link.
+  const landed = (info && info.url) || pageUrl;
   let title = '';
   if (info) {
     const post = String(info.title || '').replace(/\s+/g, ' ').trim();
     const handle = (String(info.og || '').match(/@([A-Za-z0-9._]+)/) || [])[1] || '';
     const body = post.slice(0, 80).trim();
-    title = [handle, body].filter(Boolean).join(' - ') + urlIdSuffix(pageUrl);
+    title = [handle, body].filter(Boolean).join(' - ') + urlIdSuffix(landed);
     title = title.trim();
   }
-  return { stream, title, viaNetwork: !httpSrc && !!best };
+
+  const where = String(landed).replace(/\?.*/, '');
+  if (stream) ulog.info(`브라우저 추출 성공 (시도 ${attempt}): ${where}`);
+  else ulog.warn(`브라우저 추출 실패 (시도 ${attempt}): ${loadErr || '영상 없음'} — ${where}`);
+
+  return { stream, title, viaNetwork: !httpSrc && !!best, deadPage: !stream && !!loadErr };
 }
 
 function spawnYtdlp(event, payload, urlOverride, refererOverride) {
@@ -1202,8 +1325,19 @@ async function ensureCompatible(event, id, filePath) {
 }
 
 ipcMain.on('start-download', async (event, payload) => {
-  const { id, url } = payload;
+  const { id } = payload;
+  let { url } = payload;
   const send = (text) => event.sender.send('download-progress', { id, text });
+
+  // Threads share link → the real post, before any tier looks at it.
+  if (SHARE_LINK.test(url)) {
+    const real = await resolveShareLink(url);
+    if (real !== url) {
+      send(`[Orbit] 공유 링크 → 게시물 주소: ${real}`);
+      url = real;
+      payload = { ...payload, url: real };
+    }
+  }
 
   // First pass: yt-dlp on the URL as given.
   let result = await spawnYtdlp(event, payload);
@@ -1257,7 +1391,7 @@ ipcMain.on('start-download', async (event, payload) => {
       send('[Orbit] 브라우저로 페이지를 열어 재생 중인 주소를 찾는 중…');
       let viaBrowser = { stream: null, title: '' };
       try {
-        viaBrowser = await extractViaBrowser(url);
+        viaBrowser = await extractViaBrowser(url, { onStatus: send });
       } catch (e) {
         send(`[Orbit] 브라우저 추출 실패: ${e.message}`);
       }
